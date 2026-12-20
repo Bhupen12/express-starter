@@ -1,0 +1,26 @@
+# Dependencies
+node_modules
+
+# Build output
+dist
+*.tsbuildinfo
+
+# Turborepo cache
+.turbo
+
+# Environment files (real secrets stay local)
+.env
+.env.*
+!.env.example
+
+# Test output
+coverage
+
+# Logs
+*.log
+
+# OS and editor files
+.DS_Store
+.idea
+.vscode/*
+!.vscode/settings.json
