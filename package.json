@@ -16,7 +16,9 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "clean": "pnpm -r --if-present run clean"
+    "clean": "pnpm -r --if-present run clean",
+    "new:app": "node scripts/new-app.mjs",
+    "new:package": "node scripts/new-package.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
