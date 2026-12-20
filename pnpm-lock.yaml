@@ -207,6 +207,22 @@ importers:
         specifier: ^8.76.0
         version: 8.76.0(eslint@10.17.0)(typescript@6.0.3)
 
+  apps/task-router:
+    dependencies:
+      '@repo/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.12
+        version: 26.6.12
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12))
+
   apps/test-service:
     dependencies:
       '@repo/shared':
