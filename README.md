@@ -304,6 +304,105 @@ docker run --rm --env-file apps/email-worker/.env email-worker
 
 When running an app in Docker against the databases from `pnpm infra:up`, replace `localhost` in the URLs with `host.docker.internal`.
 
+## Webhooks (when an app needs them)
+
+The starter ships no webhook code. Add it to a single app only when that app needs it.
+
+### Rules
+
+1. **Raw body first.** Providers sign the exact bytes they sent. Mount webhook routes **before** `express.json()` and give them `express.raw({ type: "application/json" })`, so `req.body` is a `Buffer`.
+2. **Verify separately from business logic.** Signature checking is one small function per provider. Handlers only ever see an already verified event.
+3. **Respond fast.** Verify, hand off the event, and return `200`. Providers retry slow or failed deliveries.
+4. **Handle duplicates.** Providers deliver the same event more than once. Save the event ID (Stripe: the event `id`, GitHub: the `X-GitHub-Delivery` header, Razorpay: the `X-Razorpay-Event-Id` header) in Postgres with a unique constraint, or in Redis with `SET key value NX EX <seconds>`. If it already exists, return `200` and skip the work.
+5. **Move heavy work to a worker when needed.** The route verifies and puts the event on a BullMQ queue. A worker app (`pnpm new:app ... --type worker`) processes it. Add `bullmq` to both apps and use `@repo/redis` for the connection.
+
+### Suggested layout inside an API app
+
+```text
+src/webhooks/github/
+├── verify.ts    signature check only
+├── handler.ts   business logic only
+└── route.ts     raw body, verify, call handler, respond
+```
+
+Add `stripe/` or `razorpay/` next to it with the same three files.
+
+### Example: GitHub
+
+`src/webhooks/github/verify.ts`
+
+```ts
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+export function isValidGithubSignature(
+  rawBody: Buffer,
+  signatureHeader: string | undefined,
+  secret: string,
+): boolean {
+  if (!signatureHeader) {
+    return false;
+  }
+
+  const expected = Buffer.from(
+    "sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex"),
+  );
+  const received = Buffer.from(signatureHeader);
+
+  if (received.length !== expected.length) {
+    return false;
+  }
+
+  return timingSafeEqual(received, expected);
+}
+```
+
+`src/webhooks/github/handler.ts`
+
+```ts
+export async function handleGithubEvent(eventName: string, payload: unknown): Promise<void> {
+  console.log(`GitHub event received: ${eventName}`);
+  // Business logic goes here.
+}
+```
+
+`src/webhooks/github/route.ts`
+
+```ts
+import express, { Router } from "express";
+import { handleGithubEvent } from "./handler.ts";
+import { isValidGithubSignature } from "./verify.ts";
+
+export function createGithubWebhookRouter(secret: string): Router {
+  const router = Router();
+
+  router.post("/webhooks/github", express.raw({ type: "application/json" }), async (req, res) => {
+    const signature = req.header("x-hub-signature-256");
+
+    if (!isValidGithubSignature(req.body, signature, secret)) {
+      res.status(401).json({ error: "Invalid signature" });
+      return;
+    }
+
+    const eventName = req.header("x-github-event") ?? "unknown";
+    const payload: unknown = JSON.parse(req.body.toString("utf8"));
+
+    await handleGithubEvent(eventName, payload);
+    res.status(200).json({ received: true });
+  });
+
+  return router;
+}
+```
+
+In `app.ts`, the order is what matters:
+
+```ts
+app.use(createGithubWebhookRouter(secret)); // raw body, must come first
+app.use(express.json());                    // everything else
+```
+
+Stripe and Razorpay follow the same shape. Only `verify.ts` differs: for Stripe, use `stripe.webhooks.constructEvent(rawBody, signature, secret)` from the official SDK, and Razorpay's SDK has a matching signature validation helper. Read each provider's current docs when you implement it.
+
 ## Development Guidelines
 
 This section is for people working on the repository. AI assistants follow the shorter rules in `CLAUDE.md`.
