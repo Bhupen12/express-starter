@@ -34,15 +34,15 @@ cp apps/<app-name>/.env.example apps/<app-name>/.env
 
 ## Daily commands (run from the root)
 
-| Command | What it does |
-| --- | --- |
-| `pnpm dev` | Start every app in watch mode |
-| `pnpm build` | Compile every package and app |
-| `pnpm test` | Run all tests |
-| `pnpm typecheck` | Type-check everything |
-| `pnpm lint` | Run ESLint |
-| `pnpm format` | Format with Prettier |
-| `pnpm clean` | Delete all `dist` folders |
+| Command          | What it does                  |
+| ---------------- | ----------------------------- |
+| `pnpm dev`       | Start every app in watch mode |
+| `pnpm build`     | Compile every package and app |
+| `pnpm test`      | Run all tests                 |
+| `pnpm typecheck` | Type-check everything         |
+| `pnpm lint`      | Run ESLint                    |
+| `pnpm format`    | Format with Prettier          |
+| `pnpm clean`     | Delete all `dist` folders     |
 
 Run a single app:
 
@@ -398,10 +398,513 @@ In `app.ts`, the order is what matters:
 
 ```ts
 app.use(createGithubWebhookRouter(secret)); // raw body, must come first
-app.use(express.json());                    // everything else
+app.use(express.json()); // everything else
 ```
 
 Stripe and Razorpay follow the same shape. Only `verify.ts` differs: for Stripe, use `stripe.webhooks.constructEvent(rawBody, signature, secret)` from the official SDK, and Razorpay's SDK has a matching signature validation helper. Read each provider's current docs when you implement it.
+
+## Worker Architecture
+
+The starter supports two kinds of workers. Neither is the default for every app, and both use the same shape: **a small runner that decides _when_ work happens, and a handler that decides _what_ the work is.**
+
+|                 | Polling worker                               | Event-driven worker                        |
+| --------------- | -------------------------------------------- | ------------------------------------------ |
+| Work arrives by | The worker asks "anything to do?" on a timer | A message or event is pushed to the worker |
+| Needs a broker  | No (just a data source, such as a database)  | Yes (Redis, RabbitMQ, Kafka, ...)          |
+| Latency         | Up to one poll interval                      | Near instant                               |
+| Idle cost       | Queries the data source even when empty      | Nothing while waiting                      |
+| Retries         | You write them                               | Built into BullMQ and most brokers         |
+| Template        | `pnpm new:app <name> --type worker`          | Convert the polling template (see below)   |
+
+**Choose polling when:** the work lives in a database table, a delay of a few seconds is fine, you want no extra infrastructure, or the job is a schedule ("every 5 minutes, clean up expired rows").
+
+**Choose event-driven when:** something should happen right after something else, work must not be lost, you need retries with backoff, or several workers must share a queue.
+
+### Polling worker
+
+This is the template that `pnpm new:app my-worker --type worker` creates.
+
+**Flow**
+
+```text
+start -> loop: handleTask() -> wait POLL_INTERVAL_MS -> handleTask() -> ...
+                                   Ctrl+C / SIGTERM -> abort signal -> loop exits -> stopped
+```
+
+**Folder structure**
+
+```text
+apps/my-worker/
+├── src/
+│   ├── config/env.ts   Zod-validated environment
+│   ├── worker.ts       runWorker(): the loop (rarely edited)
+│   └── main.ts         wiring: env, shutdown, handleTask (you edit this)
+├── tests/worker.test.ts
+├── .env.example
+├── package.json
+└── tsconfig.json
+```
+
+**Dependencies:** none beyond the template (`zod`, `@repo/shared`). Add `@repo/postgres` if the work is in Postgres.
+
+**Environment** (`.env`):
+
+```text
+NODE_ENV=development
+POLL_INTERVAL_MS=5000
+```
+
+**Run and stop**
+
+```bash
+pnpm --filter @app/my-worker dev     # start with auto-restart
+# Ctrl+C or SIGTERM: the current task finishes, then the loop exits
+pnpm --filter @app/my-worker test
+```
+
+**Error handling and retries:** `runWorker` catches every error, reports it through `onError`, and keeps running. Retrying is natural: if a failed task is still marked pending, the next poll picks it up again. Put a limit on attempts in your own data (see the example), or one bad task will be retried forever.
+
+**Realistic example: claim tasks from Postgres**
+
+Create the table:
+
+```sql
+CREATE TABLE tasks (
+  id         SERIAL PRIMARY KEY,
+  payload    TEXT NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'pending',
+  attempts   INTEGER NOT NULL DEFAULT 0
+);
+```
+
+Install and configure:
+
+```bash
+pnpm --filter @app/my-worker add @repo/postgres@workspace:*
+```
+
+Add `DATABASE_URL: z.url()` to the schema in `src/config/env.ts`, and `DATABASE_URL=postgres://postgres:postgres@localhost:5432/app` to `.env.example` and `.env`.
+
+**File:** `apps/my-worker/src/main.ts`
+
+```ts
+import { createPostgresPool } from "@repo/postgres";
+import { getErrorMessage } from "@repo/shared";
+import { loadEnv } from "./config/env.ts";
+import { runWorker } from "./worker.ts";
+
+const MAX_ATTEMPTS = 3;
+
+const env = loadEnv();
+const controller = new AbortController();
+const pool = createPostgresPool({ url: env.DATABASE_URL });
+
+function shutdown(signal: string): void {
+  console.log(`${signal} received, shutting down`);
+  controller.abort();
+}
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+
+async function doWork(payload: string): Promise<void> {
+  console.log(`Working on: ${payload}`);
+}
+
+async function handleTask(): Promise<void> {
+  // SKIP LOCKED lets several workers run at once without taking the same row.
+  const result = await pool.query<{ id: number; payload: string }>(
+    `UPDATE tasks SET status = 'processing'
+     WHERE id = (
+       SELECT id FROM tasks WHERE status = 'pending'
+       ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
+     )
+     RETURNING id, payload`,
+  );
+
+  const task = result.rows[0];
+  if (!task) return;
+
+  try {
+    await doWork(task.payload);
+    await pool.query("UPDATE tasks SET status = 'done' WHERE id = $1", [task.id]);
+  } catch (error) {
+    await pool.query(
+      `UPDATE tasks
+       SET attempts = attempts + 1,
+           status = CASE WHEN attempts + 1 >= $2 THEN 'failed' ELSE 'pending' END
+       WHERE id = $1`,
+      [task.id, MAX_ATTEMPTS],
+    );
+    throw error;
+  }
+}
+
+console.log("my-worker started");
+
+await runWorker({
+  intervalMs: env.POLL_INTERVAL_MS,
+  signal: controller.signal,
+  handleTask,
+  onError: (error) => {
+    console.error(`Task failed: ${getErrorMessage(error)}`);
+  },
+});
+
+await pool.end();
+console.log("my-worker stopped");
+```
+
+If the process crashes mid-task, that row stays in `processing`. For production, add a cleanup that resets old `processing` rows.
+
+### Event-driven worker (BullMQ)
+
+BullMQ stores jobs in Redis, which the starter already runs through `pnpm infra:up`.
+
+**Flow**
+
+```text
+producer (an API, script or other worker)
+   └─ queue.add("send-email", data) ─> Redis
+                                         └─ BullMQ pushes the job to the worker
+                                               └─ processEmail(data)
+                                                    ├─ success -> job completed
+                                                    └─ error   -> retry with backoff, up to `attempts`
+```
+
+**Folder structure**
+
+```text
+apps/email-worker/
+├── src/
+│   ├── config/env.ts     Zod-validated environment
+│   ├── queue.ts          the queue name (shared by worker and producer)
+│   ├── processor.ts      the actual work, no BullMQ inside
+│   ├── main.ts           starts the BullMQ worker and handles shutdown
+│   └── enqueue.ts        demo producer, for testing only
+├── tests/processor.test.ts
+├── .env.example
+├── package.json
+└── tsconfig.json
+```
+
+#### Create it, or convert an existing polling worker
+
+For a new worker, start with `pnpm new:app email-worker --type worker`, then follow the same steps below. For an existing polling worker, start at step 1.
+
+**1. Install the dependency.** The polling parts (`runWorker`, the abort signal) are no longer needed, but nothing else is.
+
+```bash
+pnpm --filter @app/email-worker add bullmq
+```
+
+**2. Delete the polling loop and its test.**
+
+```bash
+rm apps/email-worker/src/worker.ts apps/email-worker/tests/worker.test.ts
+```
+
+**3. Replace the environment.** `POLL_INTERVAL_MS` goes away. The worker now needs the Redis address and how many jobs to run at once.
+
+**File:** `apps/email-worker/src/config/env.ts`
+
+```ts
+import { z } from "zod";
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  REDIS_HOST: z.string().default("localhost"),
+  REDIS_PORT: z.coerce.number().int().positive().default(6379),
+  CONCURRENCY: z.coerce.number().int().positive().default(5),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+export function loadEnv(source: Record<string, string | undefined> = process.env): Env {
+  const result = envSchema.safeParse(source);
+
+  if (!result.success) {
+    console.error("Invalid environment variables:");
+    console.error(z.prettifyError(result.error));
+    process.exit(1);
+  }
+
+  return result.data;
+}
+```
+
+**File:** `apps/email-worker/.env.example` (copy the same values to `.env`)
+
+```text
+NODE_ENV=development
+REDIS_HOST=localhost
+REDIS_PORT=6379
+CONCURRENCY=5
+```
+
+BullMQ takes a host and a port instead of a URL, and it manages its own Redis connections, so `@repo/redis` is not used here.
+
+**4. Create the queue name.**
+
+**File:** `apps/email-worker/src/queue.ts`
+
+```ts
+export const QUEUE_NAME = "emails";
+```
+
+**5. Move the work into a plain function.** It knows nothing about BullMQ, so it is easy to test.
+
+**File:** `apps/email-worker/src/processor.ts`
+
+```ts
+export type EmailJobData = {
+  to: string;
+  subject: string;
+};
+
+export async function processEmail(data: EmailJobData): Promise<void> {
+  if (!data.to.includes("@")) {
+    throw new Error(`Invalid recipient: ${data.to}`);
+  }
+
+  console.log(`Sending "${data.subject}" to ${data.to}`);
+}
+```
+
+**6. Replace `main.ts`.**
+
+**File:** `apps/email-worker/src/main.ts`
+
+```ts
+import { Worker } from "bullmq";
+import { getErrorMessage } from "@repo/shared";
+import { loadEnv } from "./config/env.ts";
+import { processEmail, type EmailJobData } from "./processor.ts";
+import { QUEUE_NAME } from "./queue.ts";
+
+const env = loadEnv();
+
+const worker = new Worker<EmailJobData>(QUEUE_NAME, async (job) => processEmail(job.data), {
+  connection: { host: env.REDIS_HOST, port: env.REDIS_PORT },
+  concurrency: env.CONCURRENCY,
+});
+
+worker.on("completed", (job) => {
+  console.log(`Job ${job.id} completed`);
+});
+
+worker.on("failed", (job, error) => {
+  console.error(`Job ${job?.id} failed (attempt ${job?.attemptsMade}): ${getErrorMessage(error)}`);
+});
+
+// Without this listener, a Redis connection error would crash the process.
+worker.on("error", (error) => {
+  console.error(`Worker error: ${getErrorMessage(error)}`);
+});
+
+console.log("email-worker started, waiting for jobs");
+
+async function shutdown(signal: string): Promise<void> {
+  console.log(`${signal} received, finishing current jobs`);
+  await worker.close();
+  console.log("email-worker stopped");
+  process.exit(0);
+}
+
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+```
+
+**7. Add a demo producer and a test.**
+
+**File:** `apps/email-worker/src/enqueue.ts`
+
+```ts
+import { Queue } from "bullmq";
+import { loadEnv } from "./config/env.ts";
+import type { EmailJobData } from "./processor.ts";
+import { QUEUE_NAME } from "./queue.ts";
+
+const env = loadEnv();
+const to = process.argv[2] ?? "ana@example.com";
+
+// Retry rules belong to whoever adds the job.
+const queue = new Queue<EmailJobData>(QUEUE_NAME, {
+  connection: { host: env.REDIS_HOST, port: env.REDIS_PORT },
+  defaultJobOptions: {
+    attempts: 3,
+    backoff: { type: "exponential", delay: 1000 },
+    removeOnComplete: 100,
+    removeOnFail: 500,
+  },
+});
+
+await queue.add("send-email", { to, subject: "Hello" });
+await queue.close();
+
+console.log(`Job added for ${to}`);
+```
+
+**File:** `apps/email-worker/tests/processor.test.ts`
+
+```ts
+import { describe, expect, it } from "vitest";
+import { processEmail } from "../src/processor.ts";
+
+describe("processEmail", () => {
+  it("accepts a valid address", async () => {
+    await expect(processEmail({ to: "ana@example.com", subject: "Hi" })).resolves.toBeUndefined();
+  });
+
+  it("rejects an invalid address", async () => {
+    await expect(processEmail({ to: "nope", subject: "Hi" })).rejects.toThrow("Invalid recipient");
+  });
+});
+```
+
+Add one line to the `scripts` block of `apps/email-worker/package.json` (mind the comma on the line before):
+
+```json
+"enqueue": "node --env-file=.env src/enqueue.ts"
+```
+
+In a real project the producer is usually another app (for example, an API), which depends on `bullmq`, uses the same queue name, and sets the same job options. Delete `enqueue.ts` once you have a real producer.
+
+#### Run, test, stop
+
+```bash
+pnpm infra:up                                        # Redis must be running
+pnpm --filter @app/email-worker test                 # no Redis needed
+pnpm --filter @app/email-worker dev                  # terminal 1
+
+pnpm --filter @app/email-worker enqueue              # terminal 2: a job that succeeds
+pnpm --filter @app/email-worker enqueue bad-address  # terminal 2: a job that fails and retries
+```
+
+Expected in terminal 1: `Sending "Hello" to ana@example.com`, then `Job 1 completed`. For `bad-address`, you'll see `failed (attempt 1)`, then `(attempt 2)` about 1 second later, then `(attempt 3)` about 2 seconds after that. After the last attempt the job stays in BullMQ's failed list.
+
+**Graceful shutdown:** on Ctrl+C or SIGTERM, `worker.close()` stops taking new jobs and waits for the running ones to finish. If the process is killed hard, BullMQ detects the stalled job and gives it to a worker again.
+
+**Error handling and retries**
+
+- Any error thrown by `processEmail` marks that attempt as failed. BullMQ retries it according to `attempts` and `backoff`.
+- For errors that retrying cannot fix (bad input), throw `UnrecoverableError` from `bullmq` instead. The job fails at once with no retries.
+- Make handlers **idempotent**: a job can run twice (a retry, or a crash after the work but before the "completed" mark), so running it twice must not send two emails or charge twice.
+
+### Event-driven variant: Redis Pub/Sub
+
+Use this only for **fire-and-forget** events. Pub/Sub keeps nothing: if the worker is down or the handler fails, the message is gone, and there are no retries. If that is not acceptable, use BullMQ.
+
+```bash
+pnpm new:app order-listener --type worker
+pnpm --filter @app/order-listener add @repo/redis@workspace:*
+rm apps/order-listener/src/worker.ts apps/order-listener/tests/worker.test.ts
+```
+
+**File:** `apps/order-listener/src/config/env.ts`
+
+```ts
+import { z } from "zod";
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  REDIS_URL: z.url().default("redis://localhost:6379"),
+  CHANNEL: z.string().default("orders"),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+export function loadEnv(source: Record<string, string | undefined> = process.env): Env {
+  const result = envSchema.safeParse(source);
+
+  if (!result.success) {
+    console.error("Invalid environment variables:");
+    console.error(z.prettifyError(result.error));
+    process.exit(1);
+  }
+
+  return result.data;
+}
+```
+
+`.env.example` and `.env`:
+
+```text
+NODE_ENV=development
+REDIS_URL=redis://localhost:6379
+CHANNEL=orders
+```
+
+**File:** `apps/order-listener/src/main.ts`
+
+```ts
+import { z } from "zod";
+import { createRedisClient } from "@repo/redis";
+import { getErrorMessage } from "@repo/shared";
+import { loadEnv } from "./config/env.ts";
+
+const orderSchema = z.object({ orderId: z.string() });
+
+const env = loadEnv();
+
+// A connection that subscribes cannot run normal commands, so it is used only for listening.
+const subscriber = createRedisClient({ url: env.REDIS_URL });
+
+subscriber.on("error", (error) => {
+  console.error(`Redis error: ${getErrorMessage(error)}`);
+});
+
+async function handleMessage(message: string): Promise<void> {
+  try {
+    const order = orderSchema.parse(JSON.parse(message));
+    console.log(`Processing order ${order.orderId}`);
+  } catch (error) {
+    // No retries exist in Pub/Sub, so a bad message is logged and skipped.
+    console.error(`Message skipped: ${getErrorMessage(error)}`);
+  }
+}
+
+subscriber.on("message", (_channel, message) => {
+  void handleMessage(message);
+});
+
+await subscriber.connect();
+await subscriber.subscribe(env.CHANNEL);
+console.log(`order-listener subscribed to "${env.CHANNEL}"`);
+
+async function shutdown(signal: string): Promise<void> {
+  console.log(`${signal} received, shutting down`);
+  await subscriber.quit();
+  process.exit(0);
+}
+
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+```
+
+ioredis reconnects and subscribes again automatically after a Redis restart. Messages are handled concurrently, in the order they arrive.
+
+Test it:
+
+```bash
+pnpm infra:up
+pnpm --filter @app/order-listener dev
+docker compose exec redis redis-cli publish orders '{"orderId":"42"}'
+```
+
+Expected: `Processing order 42`. Publishing `not json` prints `Message skipped`.
+
+### RabbitMQ and Kafka
+
+These are not installed. Both follow the same pattern as the BullMQ worker, because only the part that **receives** messages changes:
+
+1. Keep `processor.ts`, `config/env.ts` and the tests.
+2. Install the client library in that one app only (for example `amqplib` for RabbitMQ, or `kafkajs` for Kafka).
+3. Add the connection variables to the Zod schema, `.env.example` and `.env`.
+4. Rewrite `main.ts`: connect, subscribe, call `processEmail(data)` for each message, acknowledge it on success, and on shutdown stop consuming, wait for in-flight messages, then disconnect.
+5. Put a shared connection factory in `packages/rabbitmq` (or `kafka`) with `pnpm new:package` only if two or more apps need it. It follows the rule of the other infrastructure packages: it takes configuration and never reads `process.env`.
+
+Retries, dead-letter queues, and ordering are provided by the broker and configured in the broker, not in the starter.
 
 ## Development Guidelines
 
@@ -452,23 +955,23 @@ apps/orders-api/
 
 ### Naming conventions
 
-| What | Style | Example |
-| --- | --- | --- |
-| Files and folders | `kebab-case` with role suffix | `order.service.ts`, `order-items/` |
-| Variables | `camelCase` | `orderTotal` |
-| Booleans | `is`, `has`, `can` prefix | `isPaid`, `hasAccess` |
-| Functions | `camelCase`, start with a verb | `getOrder`, `calculateTotal` |
-| Factory functions | `create` prefix | `createOrderService` |
-| Constants | `UPPER_SNAKE_CASE` | `MAX_RETRIES` |
-| Classes | `PascalCase` | `AppError`, `NotFoundError` |
-| Types | `PascalCase`, no `I` prefix | `Order`, `CreateOrderInput` |
-| Union types | `PascalCase` type, lowercase values | `"pending" \| "paid"` |
-| SQL tables and columns | `snake_case`, plural tables | `order_items`, `customer_id` |
-| Mongo collections | plural `camelCase` | `orderItems` |
-| API routes | plural kebab-case nouns | `/orders/:id/items` |
-| JSON and query fields | `camelCase` | `customerId` |
-| Env variables | `UPPER_SNAKE_CASE`, prefixed | `REDIS_URL` |
-| Apps and packages | kebab-case with scope | `@app/orders-api`, `@repo/redis` |
+| What                   | Style                               | Example                            |
+| ---------------------- | ----------------------------------- | ---------------------------------- |
+| Files and folders      | `kebab-case` with role suffix       | `order.service.ts`, `order-items/` |
+| Variables              | `camelCase`                         | `orderTotal`                       |
+| Booleans               | `is`, `has`, `can` prefix           | `isPaid`, `hasAccess`              |
+| Functions              | `camelCase`, start with a verb      | `getOrder`, `calculateTotal`       |
+| Factory functions      | `create` prefix                     | `createOrderService`               |
+| Constants              | `UPPER_SNAKE_CASE`                  | `MAX_RETRIES`                      |
+| Classes                | `PascalCase`                        | `AppError`, `NotFoundError`        |
+| Types                  | `PascalCase`, no `I` prefix         | `Order`, `CreateOrderInput`        |
+| Union types            | `PascalCase` type, lowercase values | `"pending" \| "paid"`              |
+| SQL tables and columns | `snake_case`, plural tables         | `order_items`, `customer_id`       |
+| Mongo collections      | plural `camelCase`                  | `orderItems`                       |
+| API routes             | plural kebab-case nouns             | `/orders/:id/items`                |
+| JSON and query fields  | `camelCase`                         | `customerId`                       |
+| Env variables          | `UPPER_SNAKE_CASE`, prefixed        | `REDIS_URL`                        |
+| Apps and packages      | kebab-case with scope               | `@app/orders-api`, `@repo/redis`   |
 
 Notes:
 
@@ -602,11 +1105,11 @@ Authentication and authorization:
 
 ### Controllers, services and repositories
 
-| Layer | Does | Never does |
-| --- | --- | --- |
+| Layer      | Does                                                                 | Never does                       |
+| ---------- | -------------------------------------------------------------------- | -------------------------------- |
 | Controller | Reads and validates the request, calls a service, sends the response | Business rules, database queries |
-| Service | Business rules, coordinates repositories | Uses `req` or `res`, writes SQL |
-| Repository | Database queries, maps rows to domain types | Business rules, HTTP |
+| Service    | Business rules, coordinates repositories                             | Uses `req` or `res`, writes SQL  |
+| Repository | Database queries, maps rows to domain types                          | Business rules, HTTP             |
 
 Not every app needs all three. A small app can use controllers and one service file. A worker has services and repositories but no controllers.
 
@@ -902,17 +1405,17 @@ Error:
 }
 ```
 
-| Status | When |
-| --- | --- |
-| 200 | Successful read or update |
-| 201 | Created, with the new resource |
-| 204 | Success with no body (delete) |
-| 400 | Invalid input |
-| 401 | Not authenticated |
-| 403 | Authenticated but not allowed |
-| 404 | Not found |
-| 409 | Conflict (duplicate, wrong state) |
-| 500 | Unexpected error |
+| Status | When                              |
+| ------ | --------------------------------- |
+| 200    | Successful read or update         |
+| 201    | Created, with the new resource    |
+| 204    | Success with no body (delete)     |
+| 400    | Invalid input                     |
+| 401    | Not authenticated                 |
+| 403    | Authenticated but not allowed     |
+| 404    | Not found                         |
+| 409    | Conflict (duplicate, wrong state) |
+| 500    | Unexpected error                  |
 
 - JSON fields are `camelCase`. Dates are ISO 8601 strings. Ids are strings.
 - `/health` is the one route that may return a different shape (`{ "status": "ok" }`).
